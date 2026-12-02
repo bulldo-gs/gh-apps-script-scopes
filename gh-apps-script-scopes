@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Review declared Apps Script OAuth scope changes between two committed Git trees."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+
+SHEETS = "https://www.googleapis.com/auth/spreadsheets"
+ABSENT = "manifest absent"
+INFERRED = "inferred or unknown"
+EXPLICIT = "explicit"
+
+
+def git(repo, *args):
+    result = subprocess.run(["git", "-C", repo, *args], capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or "Git command failed")
+    return result.stdout
+
+
+def revision(repo, name):
+    return git(repo, "rev-parse", "--verify", "--end-of-options", name + "^{commit}").decode().strip()
+
+
+def manifests(repo, commit):
+    entries = {}
+    for entry in git(repo, "ls-tree", "-rz", "--full-tree", commit).split(b"\0"):
+        if not entry:
+            continue
+        meta, raw_path = entry.split(b"\t", 1)
+        if raw_path.split(b"/")[-1] == b"appsscript.json":
+            mode, kind, blob = meta.decode().split()
+            entries[os.fsdecode(raw_path)] = (mode, kind, blob)
+    return entries
+
+
+def scopes(repo, entry, path):
+    if entry is None:
+        return ABSENT, set()
+    mode, kind, blob = entry
+    if kind != "blob" or mode not in ("100644", "100755"):
+        raise ValueError(f"{path}: expected a regular, committed manifest")
+    try:
+        manifest = json.loads(git(repo, "cat-file", "blob", blob).decode("utf-8-sig"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: invalid UTF-8 JSON ({exc})") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    if "oauthScopes" not in manifest:
+        return INFERRED, set()
+    value = manifest["oauthScopes"]
+    if not isinstance(value, list) or any(not isinstance(s, str) or not s.strip() for s in value):
+        raise ValueError(f"{path}: oauthScopes must be a list of nonempty scope strings")
+    return EXPLICIT, set(value)
+
+
+def review(repo, base, head):
+    base, head = revision(repo, base), revision(repo, head)
+    old, new = manifests(repo, base), manifests(repo, head)
+    changes = []
+    paths = sorted(old.keys() | new.keys())
+    for path in paths:
+        if old.get(path) == new.get(path):
+            continue
+        before, old_values = scopes(repo, old.get(path), path)
+        after, new_values = scopes(repo, new.get(path), path)
+        if (before, old_values) == (after, new_values):
+            continue
+        added, removed = new_values - old_values, old_values - new_values
+        broader = before == after == EXPLICIT and SHEETS + ".readonly" in old_values and SHEETS in added
+        changes.append(dict(path=path, before=before, after=after, added_declarations=sorted(added),
+                            removed_declarations=sorted(removed), sheets_readonly_to_readwrite=broader))
+    return dict(base=base, head=head, compared_paths=len(paths), unchanged_paths=len(paths)-len(changes), changes=changes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("base", help="base Git revision")
+    parser.add_argument("head", nargs="?", default="HEAD", help="new Git revision (default HEAD)")
+    parser.add_argument("--repo", default=".", help="local repository (default current directory)")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    args = parser.parse_args()
+    try:
+        result = review(args.repo, args.base, args.head)
+    except (OSError, ValueError) as exc:
+        parser.exit(2, f"gh apps-script-scopes: {exc}\n")
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return
+    print(f"{result['base'][:12]} -> {result['head'][:12]} | {result['compared_paths']} manifest paths")
+    for change in result["changes"]:
+        print(f"{ascii(change['path'])} | {change['before']} -> {change['after']}")
+        for sign, field in [("+", "added_declarations"), ("-", "removed_declarations")]:
+            for value in change[field]:
+                print(f"  {sign} {ascii(value)}")
+        if change["sheets_readonly_to_readwrite"]:
+            print("  Sheets: previously declared read-only; this revision declares read/write access.")
+    if not result["changes"]:
+        print("No explicit declaration or manifest-presence changes.")
+    print("Scope strings describe manifest declarations. Omitted oauthScopes means inferred or unknown.")
+
+
+if __name__ == "__main__":
+    main()
